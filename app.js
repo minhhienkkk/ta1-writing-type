@@ -45,7 +45,11 @@ const state = {
   customTopics: readLS('customTopics', []),
   progress: readLS('progress', {}), // topicId -> { 1: true, 2: true, 3: true, 4: true }
   topicId: readLS('lastTopicId', WRITING_TOPICS[0].id),
-  level: 1, // 1..4
+  level: 0, // 0: 2-half chunk drill, 1..4
+  repeatTarget: readLS('repeatTarget', 1), // 1, 2, or 3 reps per step
+  repDone: 0,
+  chunkPhase: 0, // 0..4 in level 0: [H1 show, H1 blind, H2 show, H2 blind, Full blind]
+  advancing: false,
   emailMode: false,
   sentences: [],
   activeSubset: null, // array of sentence indices when retrying wrong ones
@@ -124,12 +128,73 @@ function applyTheme() {
   $('themeBtn').textContent = state.theme === 'dark' ? '☀' : '☾';
 }
 
+function splitIntoTwoHalves(text) {
+  const clean = String(text || '').trim();
+  const len = clean.length;
+  if (len < 24) return [clean, ''];
+  const mid = len / 2;
+
+  // Prefer punctuation boundaries (, ; :) near the middle
+  const candidates = [];
+  for (const re of [/[,;:]\s+/g, /\s+(?:and|but|so|because|when|while|who|which|where|that|to|for|with)\s+/gi, /\s+/g]) {
+    let m;
+    while ((m = re.exec(clean)) !== null) {
+      const splitIdx = m[0].startsWith(',') || m[0].startsWith(';') || m[0].startsWith(':')
+        ? m.index + m[0].length
+        : m.index + 1;
+      const ratio = splitIdx / len;
+      if (ratio >= 0.3 && ratio <= 0.72) {
+        candidates.push({ idx: splitIdx, score: Math.abs(splitIdx - mid) });
+      }
+    }
+    if (candidates.length > 0) break;
+  }
+
+  if (candidates.length === 0) return [clean, ''];
+  candidates.sort((a, b) => a.score - b.score);
+  const cut = candidates[0].idx;
+  const first = clean.slice(0, cut).trim();
+  const second = clean.slice(cut).trim();
+  if (!first || !second) return [clean, ''];
+  return [first, second];
+}
+
+function getChunkPhases(item) {
+  const [h1, h2] = splitIntoTwoHalves(item.en);
+  if (!h2) {
+    return [
+      { label: 'Nhìn gõ', text: item.en, blind: false },
+      { label: 'Gõ mù', text: item.en, blind: true },
+    ];
+  }
+  return [
+    { label: 'Vế 1 · Nhìn', text: h1, blind: false },
+    { label: 'Vế 1 · Mù', text: h1, blind: true },
+    { label: 'Vế 2 · Nhìn', text: h2, blind: false },
+    { label: 'Vế 2 · Mù', text: h2, blind: true },
+    { label: 'Ghép cả câu', text: item.en, blind: true },
+  ];
+}
+
+function getCurrentTargetInfo() {
+  const list = getActiveSentences();
+  const item = list[state.curPos];
+  if (!item) return null;
+  if (state.level === 0) {
+    const phases = getChunkPhases(item);
+    const pIdx = Math.max(0, Math.min(phases.length - 1, state.chunkPhase));
+    state.chunkPhase = pIdx;
+    return { item, phases, phase: phases[pIdx], target: phases[pIdx].text, isBlind: phases[pIdx].blind };
+  }
+  return { item, phases: null, phase: null, target: item.en, isBlind: state.level === 3 };
+}
+
 function loadTopic(topicId, { keepLevel = true } = {}) {
   const found = getAllTopics().find((t) => t.id === topicId) || WRITING_TOPICS[0];
   state.topicId = found.id;
   writeLS('lastTopicId', found.id);
   state.emailMode = Boolean(found.supportsEmail && found.defaultEmail);
-  if (!keepLevel) state.level = 1;
+  if (!keepLevel) state.level = 0;
   rebuildSession();
 }
 
@@ -138,6 +203,8 @@ function rebuildSession(subsetIndices = null) {
   state.sentences = buildSentenceList(topic, state.emailMode);
   state.activeSubset = subsetIndices;
   state.curPos = 0;
+  state.chunkPhase = 0;
+  state.repDone = 0;
   state.typed = '';
   state.peeking = false;
   state.startedAt = null;
@@ -151,6 +218,12 @@ function rebuildSession(subsetIndices = null) {
   emailBtn.hidden = !topic.supportsEmail;
   emailBtn.classList.toggle('is-on', state.emailMode);
   $('emailToggleState').textContent = state.emailMode ? 'BẬT' : 'TẮT';
+
+  const repBtn = $('repeatToggleBtn');
+  if (repBtn) {
+    repBtn.textContent = `🔁 Lặp: ×${state.repeatTarget}`;
+    repBtn.classList.toggle('is-on', state.repeatTarget > 1);
+  }
 
   document.querySelectorAll('.mode-tab').forEach((b) => {
     b.classList.toggle('is-active', Number(b.dataset.level) === state.level);
@@ -197,13 +270,40 @@ function renderDots() {
 
 function renderTypingStage() {
   const list = getActiveSentences();
-  const item = list[state.curPos];
-  if (!item) return;
+  const info = getCurrentTargetInfo();
+  if (!info) return;
+  const { item, phases, phase, target, isBlind } = info;
 
   renderDots();
 
-  $('cueStepLabel').textContent = `Câu ${state.curPos + 1} / ${list.length}`;
+  const repTag = state.repeatTarget > 1 ? ` · Lượt ${state.repDone + 1}/${state.repeatTarget}` : '';
+  $('cueStepLabel').textContent = `Câu ${state.curPos + 1} / ${list.length}${phase ? ` · ${phase.label}` : ''}${repTag}`;
   $('cueViText').textContent = item.vi || 'Gõ lại câu tiếng Anh theo trí nhớ:';
+
+  const stepper = $('chunkStepper');
+  if (phases) {
+    stepper.hidden = false;
+    stepper.innerHTML = phases
+      .map((p, idx) => {
+        const cls = ['chunk-pill'];
+        if (idx === state.chunkPhase) cls.push('is-active');
+        else if (idx < state.chunkPhase) cls.push('is-done');
+        return `<button type="button" class="${cls.join(' ')}" data-phase="${idx}">${idx + 1}. ${escHtml(p.label)}</button>`;
+      })
+      .join('');
+    stepper.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.chunkPhase = Number(b.dataset.phase);
+        state.repDone = 0;
+        state.typed = '';
+        $('typingInput').value = '';
+        renderTypingStage();
+        focusTypingInput();
+      });
+    });
+  } else {
+    stepper.hidden = true;
+  }
 
   const hints = (item.hint || '')
     .split('·')
@@ -211,7 +311,6 @@ function renderTypingStage() {
     .filter(Boolean);
   $('cueHints').innerHTML = hints.map((h) => `<span class="hint-chip">${escHtml(h)}</span>`).join('');
 
-  const target = item.en;
   const typed = state.typed;
   const maskArr = state.level === 2 ? computeMaskArray(target) : null;
 
@@ -237,7 +336,7 @@ function renderTypingStage() {
     } else if (state.level === 2 && maskArr[i]) {
       cls.push('is-masked');
       displayChar = '·';
-    } else if (state.level === 3) {
+    } else if (isBlind) {
       cls.push('is-blind');
     }
 
@@ -270,14 +369,16 @@ function updateTelemetry() {
   $('telWpm').textContent = String(wpm);
   $('telAcc').textContent = `${acc}%`;
 
-  const list = getActiveSentences();
-  const target = list[state.curPos]?.en || '';
+  const info = getCurrentTargetInfo();
+  const target = info?.target || '';
   if (state.typed.length === target.length && state.typed !== target) {
-    $('telTip').textContent = 'Còn chữ đỏ sai chính tả — bấm Backspace sửa chuẩn để qua câu!';
+    $('telTip').textContent = 'Còn chữ đỏ sai chính tả — bấm Backspace sửa chuẩn để qua bước tiếp!';
+  } else if (state.level === 0) {
+    $('telTip').textContent = 'Học từng vế: Vế 1 (Nhìn→Mù) → Vế 2 (Nhìn→Mù) → Ghép cả câu · Tab gợi ý 1 từ';
   } else if (state.level === 3) {
     $('telTip').textContent = 'Nhìn dàn ý Việt rồi gõ Anh · Quên 1 từ bấm Tab · Soi câu giữ Alt';
   } else {
-    $('telTip').textContent = 'Gõ chuẩn tới dấu chấm cuối câu để tự động nhảy câu tiếp theo';
+    $('telTip').textContent = 'Gõ chuẩn tới cuối câu để tự động chuyển tiếp';
   }
 }
 
@@ -285,6 +386,8 @@ function jumpToSentence(pos) {
   const list = getActiveSentences();
   if (pos < 0 || pos >= list.length) return;
   state.curPos = pos;
+  state.chunkPhase = 0;
+  state.repDone = 0;
   state.typed = '';
   state.peeking = false;
   $('typingInput').value = '';
@@ -292,13 +395,68 @@ function jumpToSentence(pos) {
   focusTypingInput();
 }
 
-function handleTypingInputChange() {
-  if (state.level === 4 || !$('summaryStage').hidden) return;
+function advanceAfterExactMatch() {
+  if (state.advancing) return;
   const list = getActiveSentences();
-  const item = list[state.curPos];
-  if (!item) return;
+  const info = getCurrentTargetInfo();
+  if (!info) return;
+  state.advancing = true;
 
-  const target = item.en;
+  // Repeat current step if repeatTarget > 1
+  if (state.repDone + 1 < state.repeatTarget) {
+    state.repDone += 1;
+    setTimeout(() => {
+      state.advancing = false;
+      state.typed = '';
+      $('typingInput').value = '';
+      renderTypingStage();
+      focusTypingInput();
+    }, 150);
+    return;
+  }
+
+  state.repDone = 0;
+
+  // In Level 0, move through the 5 chunk phases before advancing sentence
+  if (state.level === 0 && info.phases && state.chunkPhase < info.phases.length - 1) {
+    setTimeout(() => {
+      state.advancing = false;
+      state.chunkPhase += 1;
+      state.typed = '';
+      $('typingInput').value = '';
+      renderTypingStage();
+      focusTypingInput();
+    }, 150);
+    return;
+  }
+
+  if (state.sentenceStatus[state.curPos] !== 'warn') {
+    state.sentenceStatus[state.curPos] = 'done';
+  }
+
+  if (state.curPos < list.length - 1) {
+    setTimeout(() => {
+      state.advancing = false;
+      state.curPos += 1;
+      state.chunkPhase = 0;
+      state.repDone = 0;
+      state.typed = '';
+      $('typingInput').value = '';
+      renderTypingStage();
+      focusTypingInput();
+    }, 160);
+  } else {
+    state.advancing = false;
+    finishTypingLevel();
+  }
+}
+
+function handleTypingInputChange() {
+  if (state.advancing || state.level === 4 || !$('summaryStage').hidden) return;
+  const info = getCurrentTargetInfo();
+  if (!info) return;
+
+  const target = info.target;
   let nextVal = $('typingInput').value;
   if (nextVal.length > target.length) {
     nextVal = nextVal.slice(0, target.length);
@@ -310,7 +468,6 @@ function handleTypingInputChange() {
   }
 
   if (nextVal.length > state.typed.length) {
-    const added = nextVal.length - state.typed.length;
     for (let k = state.typed.length; k < nextVal.length; k += 1) {
       state.totalKeystrokes += 1;
       if (nextVal[k] !== target[k]) {
@@ -320,46 +477,28 @@ function handleTypingInputChange() {
         if (w) state.mistypedWords[w] = (state.mistypedWords[w] || 0) + 1;
       }
     }
-    void added;
   }
 
   state.typed = nextVal;
   renderTypingStage();
 
-  // Exact match completion -> smooth advance!
   if (state.typed === target) {
-    if (state.sentenceStatus[state.curPos] !== 'warn') {
-      state.sentenceStatus[state.curPos] = 'done';
-    }
-    if (state.curPos < list.length - 1) {
-      setTimeout(() => {
-        state.curPos += 1;
-        state.typed = '';
-        $('typingInput').value = '';
-        renderTypingStage();
-        focusTypingInput();
-      }, 140);
-    } else {
-      finishTypingLevel();
-    }
+    advanceAfterExactMatch();
   }
 }
 
 function revealNextWord() {
   if (state.level === 4) return;
-  const list = getActiveSentences();
-  const item = list[state.curPos];
-  if (!item) return;
-  const target = item.en;
+  const info = getCurrentTargetInfo();
+  if (!info) return;
+  const target = info.target;
 
-  // Find first mismatch or end of typed
   let idx = 0;
   while (idx < state.typed.length && idx < target.length && state.typed[idx] === target[idx]) {
     idx += 1;
   }
   if (idx >= target.length) return;
 
-  // Advance to end of next word (plus following space if any)
   let end = idx;
   while (end < target.length && target[end] === ' ') end += 1;
   while (end < target.length && target[end] !== ' ') end += 1;
@@ -376,11 +515,7 @@ function revealNextWord() {
   focusTypingInput();
 
   if (state.typed === target) {
-    if (state.curPos < list.length - 1) {
-      setTimeout(() => jumpToSentence(state.curPos + 1), 220);
-    } else {
-      finishTypingLevel();
-    }
+    advanceAfterExactMatch();
   }
 }
 
@@ -430,7 +565,7 @@ function finishTypingLevel() {
   $('summaryStage').hidden = false;
 
   const nextLevel = state.level < 4 ? state.level + 1 : null;
-  const nextNames = { 2: 'Cấp 2 · Khuyết chữ', 3: 'Cấp 3 · Việt → Anh', 4: 'Cấp 4 · Thi full đoạn' };
+  const nextNames = { 1: 'Cấp 1 · Nhìn gõ', 2: 'Cấp 2 · Khuyết chữ', 3: 'Cấp 3 · Việt → Anh', 4: 'Cấp 4 · Thi full đoạn' };
 
   $('summaryCard').innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
@@ -638,7 +773,7 @@ function openTopicsModal() {
           <div class="topic-row-meta">${escHtml(t.group || 'Bài tự dán')} · ${t.sentences.length} câu · ~${wc} từ ${t.supportsEmail ? '· Hỗ trợ khung Email/Thư' : ''}</div>
         </div>
         <div class="lvl-badges">
-          ${[1, 2, 3, 4].map((lv) => `<span class="lvl-b ${prog[lv] ? 'is-done' : ''}">${lv}</span>`).join('')}
+          ${[0, 1, 2, 3, 4].map((lv) => `<span class="lvl-b ${prog[lv] ? 'is-done' : ''}">${lv}</span>`).join('')}
         </div>
       </button>`;
     })
@@ -729,6 +864,16 @@ function bindEvents() {
 
   $('prevSentenceBtn').addEventListener('click', () => jumpToSentence(state.curPos - 1));
   $('nextSentenceBtn').addEventListener('click', () => jumpToSentence(state.curPos + 1));
+  $('repeatToggleBtn').addEventListener('click', () => {
+    state.repeatTarget = state.repeatTarget >= 3 ? 1 : state.repeatTarget + 1;
+    state.repDone = 0;
+    writeLS('repeatTarget', state.repeatTarget);
+    const repBtn = $('repeatToggleBtn');
+    repBtn.textContent = `🔁 Lặp: ×${state.repeatTarget}`;
+    repBtn.classList.toggle('is-on', state.repeatTarget > 1);
+    renderTypingStage();
+    focusTypingInput();
+  });
   $('hintWordBtn').addEventListener('click', revealNextWord);
   $('peekBtn').addEventListener('click', () => triggerQuickPeek(1800));
   $('restartSentenceBtn').addEventListener('click', () => jumpToSentence(state.curPos));

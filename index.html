@@ -34,9 +34,12 @@
       </div>
     </header>
 
-    <!-- 4-LEVEL MODE BAR -->
+    <!-- 5-LEVEL MODE BAR -->
     <nav class="mode-bar" aria-label="Cấp độ luyện tập">
-      <button class="mode-tab is-active" type="button" data-level="1">
+      <button class="mode-tab is-active" type="button" data-level="0">
+        <span class="mode-num">0</span> Thuộc từng câu (2 vế)
+      </button>
+      <button class="mode-tab" type="button" data-level="1">
         <span class="mode-num">1</span> Nhìn gõ
       </button>
       <button class="mode-tab" type="button" data-level="2">
@@ -59,6 +62,7 @@
           <div class="sentence-actions">
             <button class="ghost-btn" id="prevSentenceBtn" type="button" title="Câu trước">←</button>
             <button class="ghost-btn" id="nextSentenceBtn" type="button" title="Câu sau">→</button>
+            <button class="ghost-btn" id="repeatToggleBtn" type="button" title="Số lần lặp mỗi bước trước khi qua tiếp">🔁 Lặp: ×1</button>
             <button class="ghost-btn" id="hintWordBtn" type="button" title="Gợi ý 1 từ tiếp theo (Tab)">Tab · Gợi ý 1 từ</button>
             <button class="ghost-btn" id="peekBtn" type="button" title="Soi nhanh câu mẫu (giữ Alt)">Soi mẫu</button>
             <button class="ghost-btn" id="restartSentenceBtn" type="button" title="Gõ lại câu này (Esc)">↻</button>
@@ -70,6 +74,7 @@
             <span class="cue-step" id="cueStepLabel">Câu 1 / 8</span>
             <div class="cue-hints" id="cueHints"></div>
           </div>
+          <div class="chunk-stepper" id="chunkStepper" hidden></div>
           <p class="cue-vi" id="cueViText"></p>
         </div>
 
